@@ -3,7 +3,7 @@
 
 CRAWLER_NAME = "fapnut"
 CRAWLER_PROTOCOL = "crawler.v3"
-CRAWLER_FEEDS = '[{"id":"latest","label":"最新","default":true}]'
+CRAWLER_FEEDS = '[{"id":"latest","label":"最新","default":true},{"id":"popular","label":"最热"},{"id":"most-viewed","label":"最多观看"},{"id":"longest","label":"最长"},{"id":"trending","label":"热门趋势"}]'
 
 import argparse
 import base64
@@ -461,26 +461,50 @@ def main():
 
 
 DEFAULT_BASE_URL = "https://fapnut.net"
+FEED_FILTERS = {
+    "latest": "latest",
+    "popular": "popular",
+    "most-viewed": "most-viewed",
+    "longest": "longest",
+}
 
 
 class Crawler(BaseCrawler):
     def page_url(self, page):
-        return self.base_url + ("/" if page == 1 else "/page/%d/" % page) + "?filter=latest"
+        if self.feed_id == "trending":
+            return self.base_url + ("/category/trending/" if page == 1 else "/category/trending/page/%d/" % page)
+        return self.base_url + ("/" if page == 1 else "/page/%d/" % page) + "?filter=" + FEED_FILTERS[self.feed_id]
 
     def page_number(self, address):
+        if self.feed_id == "trending":
+            match = re.fullmatch(r"/category/trending/page/(\d+)/?", address.path)
+            return int(match[1]) if match else None
         match = re.fullmatch(r"/page/(\d+)/?", address.path)
-        return int(match[1]) if match else None
+        if not match:
+            return None
+        filters = parse_qs(address.query).get("filter")
+        if filters and filters[0] != FEED_FILTERS[self.feed_id]:
+            return None
+        return int(match[1])
 
     def parse_listing(self, soup):
         rows = []
+        base_host = urlparse(self.base_url).hostname
         for card in soup.select("article.loop-video"):
+            classes = " ".join(card.get("class") or []).lower()
+            if "sponsored" in classes:
+                continue
             link = card.find("a", href=True)
-            source_id = card.get("data-post-id", "")
+            source_id = card.get("data-post-id", "").strip()
             if not link or not source_id:
+                continue
+            detail_url = urljoin(self.base_url, link["href"])
+            parsed = urlparse(detail_url)
+            if parsed.hostname != base_host:
                 continue
             title = card.select_one(".entry-header")
             duration = card.select_one(".duration")
-            rows.append(dict(id=source_id, detail_url=urljoin(self.base_url, link["href"]),
+            rows.append(dict(id=source_id, detail_url=detail_url,
                              title=title.get_text(" ", strip=True) if title else link.get("title", ""),
                              thumbnail_url=urljoin(self.base_url, card["data-main-thumb"]) if card.get("data-main-thumb") else image_url(card.find("img"), self.base_url),
                              duration_seconds=duration_seconds(duration.get_text(strip=True)) if duration else None))
@@ -506,8 +530,18 @@ class Crawler(BaseCrawler):
                                   duration_seconds=duration_seconds(node.get("duration")))
                     if result["media_url"]:
                         break
+        if not result["media_url"]:
+            source = soup.select_one("video source[src], video[src]")
+            if source and source.get("src"):
+                result["media_url"] = source["src"].strip()
         if result["media_url"]:
             result["media_url"] = urljoin(detail, result["media_url"])
+        tags = [a.get_text(" ", strip=True) for a in soup.select('a[rel="tag"], .tags-list a[href*="/tag/"]') if a.get_text(strip=True)]
+        if tags:
+            result["tags"] = tags
+        desc = meta_value(soup, "og:description")
+        if desc:
+            result["description"] = desc
         return result
 
 

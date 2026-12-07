@@ -10,7 +10,7 @@
 
 CRAWLER_NAME = "91Porn"
 CRAWLER_PROTOCOL = "crawler.v3"
-CRAWLER_FEEDS = '[{"id":"top","label":"本月最热","default":true},{"id":"new","label":"最新"}]'
+CRAWLER_FEEDS = '[{"id":"top","label":"本月最热","default":true},{"id":"new","label":"最新"},{"id":"rf","label":"最近加精"},{"id":"hot","label":"当前最热"},{"id":"mf","label":"收藏最多"},{"id":"md","label":"本月讨论"},{"id":"long","label":"10分钟以上"}]'
 
 import argparse
 import requests
@@ -65,13 +65,21 @@ LIST_PARAMS = {
     "viewtype": "basic"
 }
 DEFAULT_CATEGORY = "top"
-FEED_CATEGORIES = {"top": "top", "new": "mr"}
+FEED_CATEGORIES = {
+    "top": "top",
+    "new": "mr",
+    "rf": "rf",
+    "hot": "hot",
+    "mf": "mf",
+    "md": "md",
+    "long": "long",
+}
 
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/125.0.0.0 Safari/537.36"
+        "Chrome/142.0.0.0 Safari/537.36"
     ),
     "Accept": (
         "text/html,application/xhtml+xml,application/xml;"
@@ -818,7 +826,12 @@ class Porn91ProtocolCrawler:
         config = job.get("config", {})
         self.base_url = http_url(config.get("base_url", "https://www.91porn.com")).rstrip("/") + "/"
         self.list_url = urljoin(self.base_url, "v.php")
-        self.custom_headers = protocol_headers(config.get("headers", {}))
+        self.custom_headers = dict(protocol_headers(config.get("headers", {})))
+        raw_cookie = config.get("cookie")
+        if (isinstance(raw_cookie, str) and raw_cookie.strip()
+                and not any(k.lower() == "cookie" for k in self.custom_headers)):
+            protocol_headers({"Cookie": raw_cookie.strip()})
+            self.custom_headers["Cookie"] = raw_cookie.strip()
         self.spider = Porn91Spider(
             resume=False, quiet=True, stream_output=True,
             category=self.category, automatic_retries=False,
@@ -832,6 +845,7 @@ class Porn91ProtocolCrawler:
             self.session.proxies.update({"http": proxy_url, "https": proxy_url})
         self.pages = {}
         self.metadata = {}
+        self.state_lock = threading.Lock()
 
     def page_url(self, page):
         return self.list_url + "?" + urlencode({
@@ -854,10 +868,12 @@ class Porn91ProtocolCrawler:
     def fetch_page(self, url, deadline, scope, referer):
         # 每次抓取使用独立 Session，过期命令不会把迟到的 Cookie 写入后续命令。
         with requests.Session() as session:
-            session.headers.update(self.session.headers)
-            session.cookies.update(self.session.cookies)
-            session.proxies.update(self.session.proxies)
-            session.trust_env = self.session.trust_env
+            with self.state_lock:
+                deadline.remaining()
+                session.headers.update(self.session.headers)
+                session.cookies.update(self.session.cookies)
+                session.proxies.update(self.session.proxies)
+                session.trust_env = self.session.trust_env
             for _ in range(11):
                 deadline.remaining()
                 try:
@@ -875,6 +891,11 @@ class Porn91ProtocolCrawler:
                             url = http_url(urljoin(url, location))
                             continue
                         if status >= 400:
+                            if status == 403 and response.headers.get("cf-mitigated", "").lower() == "challenge":
+                                raise SourceError(
+                                    "source", "auth_required",
+                                    "源站触发 Cloudflare 验证（HTTP 403），请在配置 headers 中提供浏览器 Cookie 或更换出口 IP",
+                                )
                             code = {401: "auth_required", 403: "auth_required",
                                     404: "not_found", 410: "not_found",
                                     429: "rate_limited"}.get(status, "source_unavailable")
@@ -898,7 +919,9 @@ class Porn91ProtocolCrawler:
                         text = b"".join(chunks).decode("utf-8", errors="replace")
                         deadline.remaining()
                         self.check_page(text)
-                        self.session.cookies.update(session.cookies)
+                        with self.state_lock:
+                            deadline.remaining()
+                            self.session.cookies.update(session.cookies)
                         return text
                 except requests.exceptions.RequestException as error:
                     raise SourceError(scope, "source_unavailable", "源站网络请求失败", True) from error
@@ -989,13 +1012,27 @@ class Porn91ProtocolCrawler:
         deadline.remaining()
         return {"items": selected, "next_cursor": next_cursor}
 
+    def _is_same_site(self, url):
+        base_host = (urlparse(self.base_url).hostname or "").lower()
+        target_host = (urlparse(url).hostname or "").lower()
+        if not base_host or not target_host:
+            return False
+        base_root = base_host[4:] if base_host.startswith("www.") else base_host
+        return target_host == base_host or target_host == base_root or target_host.endswith("." + base_root)
+
     def media_object(self, url, referer):
         url = http_url(url)
+        same_site = self._is_same_site(url)
         headers = {"User-Agent": self.session.headers["User-Agent"], "Referer": referer}
-        headers.update(self.custom_headers)
-        prepared = self.session.prepare_request(requests.Request("GET", url, headers=headers))
-        if prepared.headers.get("Cookie"):
-            headers["Cookie"] = prepared.headers["Cookie"]
+        for name, value in self.custom_headers.items():
+            if name.lower() == "cookie" and not same_site:
+                continue
+            headers[name] = value
+        if same_site:
+            with self.state_lock:
+                prepared = self.session.prepare_request(requests.Request("GET", url, headers=headers))
+            if prepared.headers.get("Cookie"):
+                headers["Cookie"] = prepared.headers["Cookie"]
         return {"type": "url", "url": url, "headers": protocol_headers(headers)}
 
     def resolve(self, candidate, deadline):

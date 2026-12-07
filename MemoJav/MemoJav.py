@@ -3,7 +3,7 @@
 
 CRAWLER_NAME = "MemoJav"
 CRAWLER_PROTOCOL = "crawler.v3"
-CRAWLER_FEEDS = '[{"id":"milf","label":"MILF","default":true}]'
+CRAWLER_FEEDS = '[{"id":"milf","label":"MILF","default":true},{"id":"4k","label":"4K"},{"id":"married-woman","label":"人妻"},{"id":"mature-woman","label":"熟女"},{"id":"creampie","label":"中出"},{"id":"big-tits","label":"巨乳"},{"id":"home","label":"首页最新"}]'
 
 import argparse
 import base64
@@ -465,13 +465,19 @@ DEFAULT_BASE_URL = "https://memojav.org"
 
 class Crawler(BaseCrawler):
     def page_url(self, page):
-        return self.base_url + "/categories/milf" + ("/page-%d" % page if page > 1 else "")
+        if self.feed_id == "home":
+            return self.base_url + "/"
+        return self.base_url + "/categories/" + self.feed_id + ("/page-%d" % page if page > 1 else "")
 
     def page_number(self, address):
-        match = re.fullmatch(r"/categories/milf/page-(\d+)", address.path)
+        if self.feed_id == "home":
+            return None
+        match = re.fullmatch(r"/categories/" + re.escape(self.feed_id) + r"/page-(\d+)/?", address.path)
         return int(match[1]) if match else None
 
     def next_page(self, soup, page):
+        if self.feed_id == "home":
+            return None
         # This site emits relative "page-N" links without a trailing slash or a <base> element.
         if any(re.fullmatch(r"page-(\d+)", a["href"]) and int(a["href"].split("-")[1]) > page
                for a in soup.select("a[href]")):
@@ -480,8 +486,13 @@ class Crawler(BaseCrawler):
 
     def parse_listing(self, soup):
         rows = []
+        base_host = urlparse(self.base_url).hostname
         for link in soup.select("a.video-item"):
-            match = re.search(r"/video/([A-Za-z0-9-]+)/?$", link.get("href", ""))
+            href = link.get("href", "")
+            full = urljoin(self.base_url, href)
+            if urlparse(full).hostname != base_host:
+                continue
+            match = re.search(r"/video/([A-Za-z0-9-]+)/?$", urlparse(full).path)
             if not match:
                 continue
             source_id = match[1].upper()
@@ -494,6 +505,14 @@ class Crawler(BaseCrawler):
     def resolve_detail(self, source_id, detail, deadline):
         soup = BeautifulSoup(self.fetch_text(detail, deadline, "item", self.base_url + "/"), "html.parser")
         result = page_metadata(soup)
+        if result.get("title"):
+            result["title"] = re.sub(r"\s*[-|]\s*MemoJav.*$", "", result["title"], flags=re.I).strip()
+        tags = [a.get_text(" ", strip=True) for a in soup.select('a[href*="/categories/"]') if a.get_text(strip=True)]
+        if tags:
+            result["tags"] = tags
+        actresses = [a.get_text(" ", strip=True) for a in soup.select('a[href*="/actress/"]') if a.get_text(strip=True)]
+        if actresses:
+            result["author"] = ", ".join(dict.fromkeys(actresses))
         frame = soup.select_one("iframe.responsive-iframe[src]")
         embed = urljoin(detail, frame["src"]) if frame else self.base_url + "/embed/" + quote(source_id, safe="")
         self.fetch_text(embed, deadline, "item", detail)

@@ -27,6 +27,7 @@ SCRIPTS = (
     "Kanav/kanav.py",
     "MemoJav/MemoJav.py",
     "Pimpbunny/Pimpbunny.py",
+    "Truvaze/Truvaze.py",
     "WatchPorn/WatchPorn.py",
 )
 
@@ -40,6 +41,12 @@ class SourceHandler(BaseHTTPRequestHandler):
         if self.path == "/redirect-loop":
             self.send_response(302)
             self.send_header("Location", self.path)
+        elif self.path == "/cf-403":
+            self.send_response(403)
+            self.send_header("Cf-Mitigated", "challenge")
+        elif self.path == "/get_file/demo.mp4":
+            self.send_response(302)
+            self.send_header("Location", "https://cdn.example.net/stream/demo.mp4?token=abc")
         else:
             self.send_response(int(self.path.rsplit("/", 1)[1]))
             self.send_header("Retry-After", "60")
@@ -266,6 +273,92 @@ class CrawlerProtocolTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(len(result.stdout.splitlines()), 1)
                     self.assertEqual(json.loads(result.stdout), dict(type="stopped", request_id="test-stop"))
+
+    def test_fapnut_skips_sponsored_and_external_cards(self):
+        module = self.modules["Fapnut/fapnut.py"]
+        html = (
+            '<article class="loop-video" data-post-id="101">'
+            '<a href="/real-video/"><span class="entry-header">Real Video</span></a>'
+            '<span class="duration">04:20</span></article>'
+            '<article class="loop-video rtsc-sponsored-card" data-post-id="202">'
+            '<a href="/sponsored-ad/"><span class="entry-header">Ad</span></a></article>'
+            '<article class="loop-video" data-post-id="303">'
+            '<a href="https://candyai.gg/home2?via=dalzn5"><span class="entry-header">External Ad</span></a></article>'
+        )
+        with self.crawler(module) as crawler:
+            rows = crawler.parse_listing(module.BeautifulSoup(html, "html.parser"))
+            self.assertEqual([r["id"] for r in rows], ["101"])
+            self.assertEqual(rows[0]["duration_seconds"], 260)
+
+    def test_truvaze_prefers_matching_source_id_media_and_extracts_metadata(self):
+        module = self.modules["Truvaze/Truvaze.py"]
+        detail_html = (
+            '<html><head>'
+            '<meta property="og:image" content="https://pbs.twimg.com/amplify_video_thumb/1/img/thumb.jpg"/>'
+            '<meta property="og:description" content="Sample desc"/>'
+            '</head><body>'
+            '<h1>素人のX(Twitter)エロ動画（5:34） - X(Twitter)無料エロ動画保存ランキング</h1>'
+            '<a href="https://video.twimg.com/amplify_video/99/vid/otherVideo.mp4">Related</a>'
+            '<a href="https://video.twimg.com/amplify_video/1/vid/abc123.mp4?tag=29">Download</a>'
+            '<a href="/category/amateur">#素人</a>'
+            '</body></html>'
+        )
+        candidate = dict(
+            discovery_key="detail:abc123",
+            source_id="abc123",
+            locator=dict(id="abc123", detail_url=self.base_url + "/movie/abc123"),
+        )
+        with self.crawler(module) as crawler:
+            crawler.fetch_text = Mock(return_value=detail_html)
+            item = crawler.resolve(candidate, self.deadline(module, "item"))
+            self.assertEqual(item["media"]["url"], "https://video.twimg.com/amplify_video/1/vid/abc123.mp4?tag=29")
+            self.assertEqual(item["media"]["headers"]["Referer"], "https://x.com/")
+            self.assertEqual(item["media"]["headers"]["Origin"], "https://x.com")
+            self.assertEqual(item["title"], "素人のX(Twitter)エロ動画（5:34）")
+            self.assertEqual(item["duration_seconds"], 334)
+            self.assertEqual(item["thumbnail"]["url"], "https://pbs.twimg.com/amplify_video_thumb/1/img/thumb.jpg")
+            self.assertEqual(item["description"], "Sample desc")
+
+    def test_baddiesonly_resolves_get_file_redirect_to_cdn(self):
+        module = self.modules["BaddiesOnly/BaddiesOnly.py"]
+        detail_html = (
+            '<html><head><meta property="og:title" content="Demo Title - BaddiesOnly.tv"/></head>'
+            '<body><script>var flashvars = {video_url: "' + self.base_url + '/get_file/demo.mp4", '
+            'video_url_text: "1080p"};</script></body></html>'
+        )
+        candidate = dict(
+            discovery_key="detail:24018",
+            source_id="24018",
+            locator=dict(id="24018", detail_url=self.base_url + "/videos/24018/demo/"),
+        )
+        with self.crawler(module) as crawler:
+            crawler.fetch_text = Mock(return_value=detail_html)
+            item = crawler.resolve(candidate, self.deadline(module, "item"))
+            self.assertEqual(item["media"]["url"], "https://cdn.example.net/stream/demo.mp4?token=abc")
+            self.assertEqual(item["title"], "Demo Title")
+
+    def test_91porn_cloudflare_403_and_cookie_isolation(self):
+        module = self.modules["91Porn/91Porn.py"]
+        with self.crawler(module, {"cookie": "cf_clearance=secret"}) as crawler:
+            with self.assertRaises(module.SourceError) as raised:
+                crawler.fetch_page(self.base_url + "/cf-403", self.deadline(module, "source"), "source", self.base_url)
+            self.assertEqual(raised.exception.fields["code"], "auth_required")
+            self.assertIn("Cloudflare", raised.exception.fields["message"])
+            external = crawler.media_object("https://cdn.other-host.example/video.mp4", self.base_url)
+            self.assertNotIn("Cookie", external["headers"])
+            same_site = crawler.media_object(self.base_url + "/video.mp4", self.base_url)
+            self.assertIn("Cookie", same_site["headers"])
+
+    def test_memojav_supports_multiple_feeds_and_cleans_title(self):
+        module = self.modules["MemoJav/MemoJav.py"]
+        feeds = {f["id"] for f in json.loads(module.CRAWLER_FEEDS)}
+        self.assertTrue({"milf", "4k", "home"}.issubset(feeds))
+        crawler = module.Crawler(dict(feed_id="4k", config={"base_url": self.base_url}))
+        try:
+            self.assertEqual(crawler.page_url(1), self.base_url + "/categories/4k")
+            self.assertEqual(crawler.page_url(2), self.base_url + "/categories/4k/page-2")
+        finally:
+            crawler.session.close()
 
 
 if __name__ == "__main__":
