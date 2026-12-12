@@ -781,6 +781,16 @@ class Crawler(BaseCrawler):
                              duration_seconds=duration_seconds(duration.get_text(strip=True)) if duration else None))
         return rows
 
+    @staticmethod
+    def normalize_thumbnail_url(url):
+        """baddiesonly.tv omits Let's Encrypt Gen-Y intermediates; its screenshot path is served directly over HTTP."""
+        if not url:
+            return url
+        parsed = urlparse(url)
+        if parsed.scheme == "https" and (parsed.hostname or "").lower() == "baddiesonly.tv":
+            return parsed._replace(scheme="http").geturl()
+        return url
+
     def resolve_media_redirect(self, media_url, deadline, referer):
         """Resolve origin /get_file/ 302 redirects to direct CDN URLs so downstream downloaders use complete TLS chains."""
         current = http_url(media_url)
@@ -808,16 +818,24 @@ class Crawler(BaseCrawler):
                         if status in {301, 302, 303, 307, 308}:
                             location = response.headers.get("Location")
                             if not location:
-                                break
+                                raise SourceError("item", "parse_failed", "Media redirect has no Location header")
                             nxt = http_url(urljoin(current, location))
                             current = nxt
                             if urlparse(current).hostname != base_host:
                                 return current
                             continue
+                        if status >= 400:
+                            code = {401: "auth_required", 403: "auth_required", 404: "not_found",
+                                    410: "not_found", 429: "rate_limited"}.get(status, "source_unavailable")
+                            error_scope = "source" if code in {"auth_required", "rate_limited"} else "item"
+                            raise SourceError(error_scope, code, "Media redirect returned HTTP %d" % status,
+                                              code in {"rate_limited", "source_unavailable"},
+                                              retry_after(response.headers.get("Retry-After"))
+                                              if code in {"rate_limited", "source_unavailable"} else None)
                         return current
-                except requests.exceptions.RequestException:
-                    return current
-        return current
+                except requests.exceptions.RequestException as error:
+                    raise SourceError("item", "source_unavailable", "Media redirect network request failed", True) from error
+            raise SourceError("item", "source_unavailable", "Too many media redirects", True)
 
     def resolve_detail(self, source_id, detail, deadline):
         text = self.fetch_text(detail, deadline, "item", self.base_url + "/")
@@ -827,6 +845,9 @@ class Crawler(BaseCrawler):
         if result.get("media_url"):
             abs_media = urljoin(detail, result["media_url"])
             result["media_url"] = self.resolve_media_redirect(abs_media, deadline, detail)
+        thumb = result.get("thumbnail_url") or self.metadata.get(source_id, {}).get("thumbnail_url")
+        if thumb:
+            result["thumbnail_url"] = self.normalize_thumbnail_url(urljoin(detail, thumb))
         soup = BeautifulSoup(text, "html.parser")
         tags = [a.get_text(" ", strip=True) for a in soup.select('a[href*="/tags/"], a[href*="/categories/"]') if a.get_text(strip=True)]
         if tags:

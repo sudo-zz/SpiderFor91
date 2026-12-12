@@ -493,7 +493,13 @@ class Crawler(BaseCrawler):
 
     def resolve_detail(self, source_id, detail, deadline):
         text = self.fetch_text(detail, deadline, "item", self.base_url + "/")
-        result = page_metadata(BeautifulSoup(text, "html.parser"))
+        soup = BeautifulSoup(text, "html.parser")
+        result = page_metadata(soup)
+        if result.get("title"):
+            result["title"] = re.sub(r"\s*[-|]\s*91PinSe.*$", "", result["title"], flags=re.I).strip()
+        desc = meta_value(soup, "og:description")
+        if desc:
+            result["description"] = desc
         match = re.search(r"playbackApiUrl\s*=\s*['\"]([^'\"]+)['\"]", text)
         api = urljoin(detail, match[1]) if match else self.base_url + "/api/videos/" + quote(source_id, safe="") + "/playback"
         body = self.fetch_text(api, deadline, "item", detail, method="POST",

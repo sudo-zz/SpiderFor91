@@ -44,9 +44,34 @@ class SourceHandler(BaseHTTPRequestHandler):
         elif self.path == "/cf-403":
             self.send_response(403)
             self.send_header("Cf-Mitigated", "challenge")
+        elif self.path == "/bunny-403":
+            body = b'<html><script src="/.bunny-shield/assets/shield-challenge.js"></script></html>'
+            self.send_response(403)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         elif self.path == "/get_file/demo.mp4":
             self.send_response(302)
             self.send_header("Location", "https://cdn.example.net/stream/demo.mp4?token=abc")
+        elif self.path == "/get_file/rate_limited.mp4":
+            self.send_response(429)
+            self.send_header("Retry-After", "45")
+        elif self.path == "/hls/live.m3u8":
+            body = b"#EXTM3U\n#EXT-X-VERSION:7\n#EXTINF:8.0,\nmaster0.m4s\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        elif self.path == "/hls/dead.m3u8":
+            body = b"<!doctype html><html><body>Not found</body></html>"
+            self.send_response(404)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         else:
             self.send_response(int(self.path.rsplit("/", 1)[1]))
             self.send_header("Retry-After", "60")
@@ -352,13 +377,121 @@ class CrawlerProtocolTests(unittest.TestCase):
     def test_memojav_supports_multiple_feeds_and_cleans_title(self):
         module = self.modules["MemoJav/MemoJav.py"]
         feeds = {f["id"] for f in json.loads(module.CRAWLER_FEEDS)}
-        self.assertTrue({"milf", "4k", "home"}.issubset(feeds))
+        self.assertTrue({"milf", "best", "4k", "home"}.issubset(feeds))
         crawler = module.Crawler(dict(feed_id="4k", config={"base_url": self.base_url}))
         try:
             self.assertEqual(crawler.page_url(1), self.base_url + "/categories/4k")
             self.assertEqual(crawler.page_url(2), self.base_url + "/categories/4k/page-2")
         finally:
             crawler.session.close()
+        best = module.Crawler(dict(feed_id="best", config={"base_url": self.base_url}))
+        try:
+            self.assertEqual(best.page_url(1), self.base_url + "/best/")
+            self.assertEqual(best.page_url(2), self.base_url + "/best/page-2")
+        finally:
+            best.session.close()
+
+    def test_memojav_verifies_hls_and_skips_encoding_without_retry(self):
+        module = self.modules["MemoJav/MemoJav.py"]
+        with self.crawler(module) as crawler:
+            crawler.verify_media_url(self.base_url + "/hls/live.m3u8", "hls", self.base_url, self.deadline(module, "item"))
+            with self.assertRaises(module.SourceError) as dead:
+                crawler.verify_media_url(self.base_url + "/hls/dead.m3u8", "hls", self.base_url, self.deadline(module, "item"))
+            self.assertEqual(dead.exception.fields["scope"], "item")
+            self.assertEqual(dead.exception.fields["code"], "not_found")
+            self.assertFalse(dead.exception.fields["retryable"])
+
+            responses = [
+                '<html><head><meta property="og:title" content="NSFS-477 - MemoJav"/></head><body><iframe class="responsive-iframe" src="/embed/NSFS-477"></iframe></body></html>',
+                "<html></html>",
+                'for (;;);{"type":"encoding","success":true}',
+            ]
+            crawler.fetch_text = Mock(side_effect=responses)
+            with self.assertRaises(module.SourceError) as enc:
+                crawler.resolve_detail("NSFS-477", self.base_url + "/video/NSFS-477", self.deadline(module, "item"))
+            self.assertEqual(enc.exception.fields["scope"], "item")
+            self.assertEqual(enc.exception.fields["code"], "not_found")
+            self.assertFalse(enc.exception.fields["retryable"])
+
+    def test_baddiesonly_normalizes_origin_thumbnail_and_propagates_redirect_errors(self):
+        module = self.modules["BaddiesOnly/BaddiesOnly.py"]
+        self.assertEqual(
+            module.Crawler.normalize_thumbnail_url("https://baddiesonly.tv/contents/videos_screenshots/24000/24027/preview.jpg"),
+            "http://baddiesonly.tv/contents/videos_screenshots/24000/24027/preview.jpg",
+        )
+        self.assertEqual(
+            module.Crawler.normalize_thumbnail_url("https://cdn.example.net/thumb.jpg"),
+            "https://cdn.example.net/thumb.jpg",
+        )
+        with self.crawler(module) as crawler:
+            with self.assertRaises(module.SourceError) as raised:
+                crawler.resolve_media_redirect(self.base_url + "/get_file/rate_limited.mp4", self.deadline(module, "item"), self.base_url)
+            self.assertEqual(raised.exception.fields["scope"], "source")
+            self.assertEqual(raised.exception.fields["code"], "rate_limited")
+            self.assertTrue(raised.exception.fields["retryable"])
+            self.assertEqual(raised.exception.fields["retry_after_seconds"], 45)
+
+    def test_pimpbunny_extracts_astro_island_sources_and_bunny_shield(self):
+        module = self.modules["Pimpbunny/Pimpbunny.py"]
+        props = json.dumps({
+            "videoId": [0, 205217],
+            "initialSource": [0, "https://pimpbunny.com/get_video/42/hash/205217_720p.mp4/?v-acctoken=tok720"],
+            "sources": [1, [
+                [0, {"name": [0, "1080p"], "quality": [0, "hd"], "src": [0, "https://pimpbunny.com/get_video/42/hash/205217_1080p.mp4/?v-acctoken=tok1080"]}],
+                [0, {"name": [0, "720p"], "quality": [0, "hd"], "src": [0, "https://pimpbunny.com/get_video/42/hash/205217_720p.mp4/?v-acctoken=tok720"]}],
+            ]],
+            "models": [1, [[0, {"name": [0, "Hannah Owo"]}]]],
+        })
+        detail_html = (
+            '<html><head>'
+            '<meta property="og:title" content="Demo Clip | PimpBunny"/>'
+            '<meta property="og:image" content="https://pimpbunny.com/thumb.jpg"/>'
+            '<meta property="og:description" content="Sample description"/>'
+            '</head><body>'
+            '<astro-island component-url="/_astro/OpenPlayer.js" props=\'' + props + '\'></astro-island>'
+            '</body></html>'
+        )
+        candidate = dict(
+            discovery_key="detail:demo-clip",
+            source_id="demo-clip",
+            locator=dict(id="demo-clip", detail_url=self.base_url + "/videos/demo-clip/"),
+        )
+        with self.crawler(module, {"cookie": "pb=secret"}) as crawler:
+            crawler.fetch_text = Mock(return_value=detail_html)
+            item = crawler.resolve(candidate, self.deadline(module, "item"))
+            self.assertEqual(item["media"]["url"], "https://pimpbunny.com/get_video/42/hash/205217_1080p.mp4/?v-acctoken=tok1080")
+            self.assertEqual(item["title"], "Demo Clip")
+            self.assertEqual(item["author"], "Hannah Owo")
+            self.assertEqual(item["thumbnail"]["url"], "https://pimpbunny.com/thumb.jpg")
+            self.assertNotIn("Cookie", crawler.media_object("https://other.example/v.mp4", self.base_url)["headers"])
+
+        with self.crawler(module) as crawler:
+            with self.assertRaises(module.SourceError) as shield:
+                crawler.fetch_text(self.base_url + "/bunny-403", self.deadline(module, "source"), "source", self.base_url)
+            self.assertEqual(shield.exception.fields["code"], "auth_required")
+            self.assertIn("Bunny Shield", shield.exception.fields["message"])
+
+    def test_91pinse_cleans_title_and_kanav_category_feeds(self):
+        pinse = self.modules["91Pinse/91Pinse.py"]
+        with self.crawler(pinse) as crawler:
+            crawler.fetch_text = Mock(side_effect=[
+                '<html><head><meta property="og:title" content="测试视频 - 91PinSe"/></head><body></body></html>',
+                '{"url":"https://cdn.example/video/pl.m3u8"}',
+            ])
+            cand = dict(discovery_key="detail:123", source_id="123", locator=dict(id="123", detail_url=self.base_url + "/v/123"))
+            item = crawler.resolve(cand, self.deadline(pinse, "item"))
+            self.assertEqual(item["title"], "测试视频")
+            self.assertEqual(item["media"]["url"], "https://cdn.example/video/pl.m3u8")
+
+        kanav = self.modules["Kanav/kanav.py"]
+        feeds = {f["id"] for f in json.loads(kanav.CRAWLER_FEEDS)}
+        self.assertTrue({"latest", "hot", "chinese-sub", "domestic", "tanhua"}.issubset(feeds))
+        sub = kanav.Crawler(dict(feed_id="chinese-sub", config={"base_url": self.base_url}))
+        try:
+            self.assertEqual(sub.page_url(1), self.base_url + "/index.php/vod/show/id/1.html")
+            self.assertEqual(sub.page_url(2), self.base_url + "/index.php/vod/show/id/1/page/2.html")
+        finally:
+            sub.session.close()
 
 
 if __name__ == "__main__":

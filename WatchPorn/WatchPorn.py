@@ -549,7 +549,18 @@ class Crawler(BaseCrawler):
         return rows
 
     def resolve_detail(self, source_id, detail, deadline):
-        return kvs_media(self.fetch_text(detail, deadline, "item", self.base_url + "/"))
+        text = self.fetch_text(detail, deadline, "item", self.base_url + "/")
+        result = kvs_media(text)
+        if result.get("title"):
+            result["title"] = re.sub(r"\s*[-|]\s*WatchPorn(?:\.to)?.*$", "", result["title"], flags=re.I).strip()
+        soup = BeautifulSoup(text, "html.parser")
+        desc = meta_value(soup, "og:description")
+        if desc:
+            result["description"] = desc
+        tags = [a.get_text(" ", strip=True) for a in soup.select('a[href*="/tags/"], a[href*="/categories/"]') if a.get_text(strip=True)]
+        if tags:
+            result["tags"] = tags
+        return result
 
 
 if __name__ == "__main__":

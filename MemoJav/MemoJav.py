@@ -3,7 +3,7 @@
 
 CRAWLER_NAME = "MemoJav"
 CRAWLER_PROTOCOL = "crawler.v3"
-CRAWLER_FEEDS = '[{"id":"milf","label":"MILF","default":true},{"id":"4k","label":"4K"},{"id":"married-woman","label":"人妻"},{"id":"mature-woman","label":"熟女"},{"id":"creampie","label":"中出"},{"id":"big-tits","label":"巨乳"},{"id":"home","label":"首页最新"}]'
+CRAWLER_FEEDS = '[{"id":"milf","label":"MILF","default":true},{"id":"best","label":"精选热门"},{"id":"4k","label":"4K"},{"id":"married-woman","label":"人妻"},{"id":"mature-woman","label":"熟女"},{"id":"creampie","label":"中出"},{"id":"big-tits","label":"巨乳"},{"id":"home","label":"首页最新"}]'
 
 import argparse
 import base64
@@ -467,13 +467,56 @@ class Crawler(BaseCrawler):
     def page_url(self, page):
         if self.feed_id == "home":
             return self.base_url + "/"
+        if self.feed_id == "best":
+            return self.base_url + "/best/" + ("page-%d" % page if page > 1 else "")
         return self.base_url + "/categories/" + self.feed_id + ("/page-%d" % page if page > 1 else "")
 
     def page_number(self, address):
         if self.feed_id == "home":
             return None
+        if self.feed_id == "best":
+            match = re.fullmatch(r"/best/page-(\d+)/?", address.path)
+            return int(match[1]) if match else None
         match = re.fullmatch(r"/categories/" + re.escape(self.feed_id) + r"/page-(\d+)/?", address.path)
         return int(match[1]) if match else None
+
+    def verify_media_url(self, media_url, kind, referer, deadline):
+        """Verify resolved stream URL is actually alive on CDN (older MemoJav items often return dead 404 HLS playlists)."""
+        url = http_url(media_url)
+        with requests.Session() as session:
+            with self.state_lock:
+                deadline.remaining()
+                session.headers.update(self.session.headers)
+                session.proxies.update(self.session.proxies)
+                session.trust_env = self.session.trust_env
+            headers = {"Range": "bytes=0-1023"}
+            if referer:
+                headers["Referer"] = referer
+            try:
+                with session.get(url, headers=headers,
+                                 timeout=Timeout(total=min(20, deadline.remaining())),
+                                 stream=True, allow_redirects=True) as response:
+                    deadline.remaining()
+                    status = response.status_code
+                    if status in {401, 403, 404, 410}:
+                        raise SourceError("item", "not_found", "Video stream is no longer available on CDN (HTTP %d)" % status)
+                    if status == 429:
+                        raise SourceError("source", "rate_limited", "Media CDN rate limited (HTTP 429)", True,
+                                          retry_after(response.headers.get("Retry-After")))
+                    if status >= 500:
+                        raise SourceError("item", "source_unavailable", "Media CDN returned HTTP %d" % status, True,
+                                          retry_after(response.headers.get("Retry-After")))
+                    if kind == "hls":
+                        sample = b""
+                        for chunk in response.iter_content(chunk_size=2048):
+                            deadline.remaining()
+                            sample += chunk
+                            if len(sample) >= 2048:
+                                break
+                        if b"#EXTM3U" not in sample:
+                            raise SourceError("item", "not_found", "Media stream returned invalid HLS playlist")
+            except requests.exceptions.RequestException as error:
+                raise SourceError("item", "source_unavailable", "Media stream verification failed", True) from error
 
     def next_page(self, soup, page):
         if self.feed_id == "home":
@@ -527,11 +570,13 @@ class Crawler(BaseCrawler):
         if kind == "deleted":
             raise SourceError("item", "not_found", "Video has been deleted")
         if kind == "encoding":
-            raise SourceError("item", "source_unavailable", "Video is still being processed", True, 60)
+            raise SourceError("item", "not_found", "Video is still encoding and not playable yet")
         if data.get("success") is not True or kind not in {"hls", "mp4"} or not data.get("url"):
             raise SourceError("item", "parse_failed", "Video information API returned no playable URL")
         media = unquote(data["url"])
-        result["media_url"] = media + "=m37" if kind == "mp4" else media
+        media_url = media + "=m37" if kind == "mp4" else media
+        self.verify_media_url(media_url, kind, embed, deadline)
+        result["media_url"] = media_url
         result["media_referer"] = embed
         result["thumbnail_referer"] = ""
         return result

@@ -178,7 +178,12 @@ class BaseCrawler:
         self.feed_id = job["feed_id"]
         self.config = job.get("config", {})
         self.base_url = http_url(self.config.get("base_url", DEFAULT_BASE_URL)).rstrip("/")
-        self.custom_headers = protocol_headers(self.config.get("headers", {}))
+        self.custom_headers = dict(protocol_headers(self.config.get("headers", {})))
+        raw_cookie = self.config.get("cookie")
+        if (isinstance(raw_cookie, str) and raw_cookie.strip()
+                and not any(k.lower() == "cookie" for k in self.custom_headers)):
+            protocol_headers({"Cookie": raw_cookie.strip()})
+            self.custom_headers["Cookie"] = raw_cookie.strip()
         self.session = requests.Session()  # requests' default adapter performs no automatic retries.
         self.session.headers.update({"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"})
         self.session.headers.update(self.custom_headers)
@@ -222,7 +227,19 @@ class BaseCrawler:
                             code = {401: "auth_required", 403: "auth_required", 404: "not_found",
                                     410: "not_found", 429: "rate_limited"}.get(status, "source_unavailable")
                             error_scope = "source" if code in {"auth_required", "rate_limited"} else scope
-                            raise SourceError(error_scope, code, "Source returned HTTP %d" % status,
+                            message = "Source returned HTTP %d" % status
+                            if status == 403:
+                                body_preview = b""
+                                for chunk in response.iter_content(chunk_size=8192):
+                                    body_preview += chunk
+                                    if len(body_preview) >= 8192:
+                                        break
+                                preview_text = body_preview.decode("utf-8", errors="ignore")
+                                if "bunny-shield" in preview_text or "shield-challenge" in preview_text:
+                                    message = "源站触发 Bunny Shield 验证（HTTP 403），请降低请求频率、在配置 headers 中提供浏览器 Cookie 或更换出口 IP"
+                                elif response.headers.get("cf-mitigated", "").lower() == "challenge":
+                                    message = "源站触发 Cloudflare 验证（HTTP 403），请在配置 headers 中提供浏览器 Cookie 或更换出口 IP"
+                            raise SourceError(error_scope, code, message,
                                               code in {"rate_limited", "source_unavailable"},
                                               retry_after(response.headers.get("Retry-After"))
                                               if code in {"rate_limited", "source_unavailable"} else None)
@@ -236,6 +253,8 @@ class BaseCrawler:
                         text = b"".join(chunks).decode("utf-8", errors="replace")
                         if ("cf-chl-" in text and "challenge-platform" in text) or ("Just a moment" in text and len(text) < 8000):
                             raise SourceError("source", "auth_required", "Source requires browser verification or a valid Cookie")
+                        if "bunny-shield" in text or "shield-challenge.js" in text:
+                            raise SourceError("source", "auth_required", "源站触发 Bunny Shield 验证，请降低请求频率、提供浏览器 Cookie 或更换出口 IP")
                         with self.state_lock:
                             deadline.remaining()
                             self.session.cookies.update(session.cookies)
@@ -304,16 +323,29 @@ class BaseCrawler:
         deadline.remaining()
         return dict(items=selected, next_cursor=following)
 
+    def _is_same_site(self, url):
+        base_host = (urlparse(self.base_url).hostname or "").lower()
+        target_host = (urlparse(url).hostname or "").lower()
+        if not base_host or not target_host:
+            return False
+        base_root = base_host[4:] if base_host.startswith("www.") else base_host
+        return target_host == base_host or target_host == base_root or target_host.endswith("." + base_root)
+
     def media_object(self, url, referer):
         url = http_url(url)
+        same_site = self._is_same_site(url)
         headers = {"User-Agent": self.session.headers["User-Agent"]}
         if referer:
             headers["Referer"] = referer
-        headers.update(self.custom_headers)
-        with self.state_lock:
-            prepared = self.session.prepare_request(requests.Request("GET", url, headers=headers))
-        if prepared.headers.get("Cookie"):
-            headers["Cookie"] = prepared.headers["Cookie"]
+        for name, value in self.custom_headers.items():
+            if name.lower() == "cookie" and not same_site:
+                continue
+            headers[name] = value
+        if same_site:
+            with self.state_lock:
+                prepared = self.session.prepare_request(requests.Request("GET", url, headers=headers))
+            if prepared.headers.get("Cookie"):
+                headers["Cookie"] = prepared.headers["Cookie"]
         return dict(type="url", url=url, headers=protocol_headers(headers))
 
     def resolve(self, candidate, deadline):
@@ -521,6 +553,81 @@ def kvs_media(text):
     return result
 
 
+def _decode_astro_value(value):
+    if isinstance(value, list) and len(value) == 2 and isinstance(value[0], int):
+        kind, payload = value
+        if kind == 0:
+            if isinstance(payload, dict):
+                return {k: _decode_astro_value(v) for k, v in payload.items()}
+            return payload
+        if kind == 1 and isinstance(payload, list):
+            return [_decode_astro_value(item) for item in payload]
+    return value
+
+
+def astro_player_media(soup):
+    result = page_metadata(soup)
+    candidates = []
+    models = []
+    for island in soup.select("astro-island[props]"):
+        raw_props = island.get("props")
+        if not raw_props:
+            continue
+        try:
+            props = json.loads(raw_props)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(props, dict):
+            continue
+        decoded = {k: _decode_astro_value(v) for k, v in props.items()}
+        sources = decoded.get("sources")
+        if isinstance(sources, list):
+            for entry in sources:
+                if not isinstance(entry, dict):
+                    continue
+                src = str(entry.get("src") or "").strip()
+                if not src or not src.startswith(("http://", "https://", "//", "/")):
+                    continue
+                label = str(entry.get("name") or entry.get("quality") or "")
+                quality = re.search(r"(\d{3,4})p", label + " " + src)
+                is_preview = "_preview." in src.lower() or "_pb_preview." in src.lower()
+                candidates.append((0 if is_preview else 1, int(quality[1]) if quality else 0, src))
+        initial = str(decoded.get("initialSource") or "").strip()
+        if initial and initial.startswith(("http://", "https://", "//", "/")):
+            quality = re.search(r"(\d{3,4})p", initial)
+            is_preview = "_preview." in initial.lower() or "_pb_preview." in initial.lower()
+            candidates.append((0 if is_preview else 1, int(quality[1]) if quality else 0, initial))
+        raw_models = decoded.get("models")
+        if isinstance(raw_models, list):
+            for model in raw_models:
+                if isinstance(model, dict):
+                    name = str(model.get("name") or model.get("title") or "").strip()
+                    if name:
+                        models.append(name)
+                elif isinstance(model, str) and model.strip():
+                    models.append(model.strip())
+    if candidates:
+        result["media_url"] = max(candidates, key=lambda item: (item[0], item[1]))[2]
+    if models:
+        result["author"] = ", ".join(dict.fromkeys(models))
+    for script in soup.select('script[type="application/ld+json"]'):
+        try:
+            data = json.loads(script.get_text())
+        except (ValueError, TypeError):
+            continue
+        nodes = data if isinstance(data, list) else data.get("@graph", [data]) if isinstance(data, dict) else []
+        for node in nodes:
+            if not isinstance(node, dict) or node.get("@type") != "VideoObject":
+                continue
+            if not result.get("duration_seconds"):
+                result["duration_seconds"] = duration_seconds(node.get("duration"))
+            if not result.get("thumbnail_url") and isinstance(node.get("thumbnailUrl"), str):
+                result["thumbnail_url"] = node["thumbnailUrl"].strip()
+            if not result.get("description") and isinstance(node.get("description"), str):
+                result["description"] = node["description"].strip()
+    return result
+
+
 DEFAULT_BASE_URL = "https://pimpbunny.com"
 FEED_SORTS = {"hot": "video_viewed", "latest": "post_date", "top": "rating"}
 
@@ -543,7 +650,7 @@ class Crawler(BaseCrawler):
             image = link.find("img")
             if image is None:
                 continue
-            title = link.select_one('[class*="card-title"]')
+            title = link.select_one('[class*="card-title"], [class*="title"]')
             rows.append(dict(id=match[1], detail_url=self.base_url + "/videos/" + match[1] + "/",
                              title=image.get("alt") or (title.get_text(" ", strip=True) if title else ""),
                              thumbnail_url=image_url(image, self.base_url)))
@@ -551,7 +658,28 @@ class Crawler(BaseCrawler):
 
     def resolve_detail(self, source_id, detail, deadline):
         # Preserve v-acctoken and every other signed query parameter.
-        return kvs_media(self.fetch_text(detail, deadline, "item", self.page_url(1)))
+        text = self.fetch_text(detail, deadline, "item", self.page_url(1))
+        soup = BeautifulSoup(text, "html.parser")
+        result = astro_player_media(soup)
+        if not result.get("media_url"):
+            fallback = kvs_media(text)
+            for key, value in fallback.items():
+                if value and not result.get(key):
+                    result[key] = value
+        if result.get("title"):
+            result["title"] = re.sub(r"\s*[|\-]\s*PimpBunny.*$", "", result["title"], flags=re.I).strip()
+        if not result.get("description"):
+            desc = meta_value(soup, "og:description")
+            if desc:
+                result["description"] = desc
+        if not result.get("author"):
+            models = [a.get_text(" ", strip=True) for a in soup.select('a[href*="/onlyfans-models/"], a[href*="/models/"]') if a.get_text(strip=True)]
+            if models:
+                result["author"] = ", ".join(dict.fromkeys(models))
+        tags = [a.get_text(" ", strip=True) for a in soup.select('a[href*="/tags/"], a[href*="/categories/"]') if a.get_text(strip=True)]
+        if tags:
+            result["tags"] = tags
+        return result
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 
 CRAWLER_NAME = "kanav"
 CRAWLER_PROTOCOL = "crawler.v3"
-CRAWLER_FEEDS = '[{"id":"latest","label":"最新自拍","default":true},{"id":"hot","label":"热门"}]'
+CRAWLER_FEEDS = '[{"id":"latest","label":"最新自拍","default":true},{"id":"hot","label":"热门"},{"id":"chinese-sub","label":"中文字幕"},{"id":"censored","label":"日韩有码"},{"id":"uncensored","label":"日韩无码"},{"id":"domestic","label":"国产AV"},{"id":"leaked","label":"自拍泄密"},{"id":"tanhua","label":"探花约炮"},{"id":"anchor","label":"主播录制"}]'
 
 import argparse
 import base64
@@ -461,15 +461,27 @@ def main():
 
 
 DEFAULT_BASE_URL = "https://kanav.ad"
+FEED_CATEGORY_IDS = {
+    "chinese-sub": "1",
+    "censored": "2",
+    "uncensored": "3",
+    "domestic": "4",
+    "leaked": "30",
+    "tanhua": "31",
+    "anchor": "32",
+}
 
 
 class Crawler(BaseCrawler):
     def __init__(self, job):
         super().__init__(job)
-        category = str(self.config.get("category_id", 22))
-        if not category.isdigit() or int(category) < 1:
-            raise ValueError("config.category_id must be a positive integer")
-        self.category_id = str(int(category))
+        if self.feed_id in FEED_CATEGORY_IDS:
+            self.category_id = FEED_CATEGORY_IDS[self.feed_id]
+        else:
+            category = str(self.config.get("category_id", 22))
+            if not category.isdigit() or int(category) < 1:
+                raise ValueError("config.category_id must be a positive integer")
+            self.category_id = str(int(category))
 
     def page_url(self, page):
         if self.feed_id == "hot":
